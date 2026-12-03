@@ -536,68 +536,199 @@ def staff_delete(item_id):
     return redirect(url_for("staff"))
 
 
-@app.route("/resource-optimization", methods=["GET","POST"])
+@app.route("/resource-optimization", methods=["GET", "POST"])
 @login_required
 def resource_optimization():
-    con=db()
-    exam_rows=con.execute("SELECT * FROM exams ORDER BY exam_date,start_time").fetchall()
-    result=[]
-    if request.method=="POST":
-        exam_id=int(request.form.get("exam_id","0"))
-        exam=con.execute("SELECT * FROM exams WHERE id=?",(exam_id,)).fetchone()
+    con = db()
+    exam_rows = con.execute(
+        "SELECT * FROM exams ORDER BY exam_date, start_time"
+    ).fetchall()
+
+    if request.method == "POST":
+        try:
+            exam_id = int(request.form.get("exam_id", "0"))
+        except (TypeError, ValueError):
+            exam_id = 0
+
+        exam = con.execute(
+            "SELECT * FROM exams WHERE id=?", (exam_id,)
+        ).fetchone()
+
         if not exam:
             flash("Select a valid examination.", "error")
         else:
-            batches=con.execute("SELECT * FROM student_batches WHERE exam_id=? ORDER BY branch,from_usn",(exam_id,)).fetchall()
-            rooms=con.execute("SELECT * FROM rooms WHERE active=1 ORDER BY capacity,room_no").fetchall()
-            con.execute("DELETE FROM allotments WHERE exam_id=?",(exam_id,))
-            occupied=con.execute("""SELECT DISTINCT a.room_id FROM allotments a JOIN exams e ON e.id=a.exam_id
-                WHERE e.exam_date=? AND e.start_time < ? AND ? < e.end_time""",
-                (exam["exam_date"],exam["end_time"],exam["start_time"])).fetchall()
-            occupied_ids={r["room_id"] for r in occupied}
-            free_rooms=[r for r in rooms if r["id"] not in occupied_ids]
-            if not batches: flash("No USN ranges are registered for this examination.", "error")
-            elif not free_rooms: flash("No rooms are available for this examination time.", "error")
+            batches = con.execute("""
+                SELECT * FROM student_batches
+                WHERE exam_id=?
+                ORDER BY branch, semester, from_usn
+            """, (exam_id,)).fetchall()
+
+            rooms = con.execute("""
+                SELECT * FROM rooms
+                WHERE active=1
+                ORDER BY room_no
+            """).fetchall()
+
+            # Remove only this exam's previous allotments. Other exams'
+            # room assignments remain available for the conflict check.
+            con.execute("DELETE FROM allotments WHERE exam_id=?", (exam_id,))
+
+            occupied = con.execute("""
+                SELECT DISTINCT a.room_id
+                FROM allotments a
+                JOIN exams e ON e.id=a.exam_id
+                WHERE e.exam_date=?
+                  AND e.start_time < ?
+                  AND ? < e.end_time
+            """, (
+                exam["exam_date"],
+                exam["end_time"],
+                exam["start_time"]
+            )).fetchall()
+
+            occupied_ids = {row["room_id"] for row in occupied}
+            free_rooms = [
+                dict(room) for room in rooms
+                if room["id"] not in occupied_ids
+            ]
+
+            if not batches:
+                flash(
+                    "No USN ranges are registered for this examination.",
+                    "error"
+                )
+            elif not free_rooms:
+                flash(
+                    "No rooms are available for this examination time.",
+                    "error"
+                )
             else:
-                room_index=0
-                failed=False
-                for batch in batches:
-                    prefix, current, width = parse_usn(batch["from_usn"])
-                    end_prefix, end, end_width = parse_usn(batch["to_usn"])
+                try:
+                    # Keep each branch + semester as its own ordered USN group.
+                    groups = []
+                    seen_usns = set()
 
-                    if prefix != end_prefix:
-                        failed = True
-                        break
-                    while current<=end:
-                        while room_index<len(free_rooms) and free_rooms[room_index]["capacity"]<=0:
-                            room_index+=1
-                        if room_index>=len(free_rooms):
-                            failed=True; break
-                        room=free_rooms[room_index]
-                        count=min(room["capacity"],end-current+1)
-                        last = current + count - 1
+                    for batch in batches:
+                        prefix, first_num, width = parse_usn(
+                            batch["from_usn"]
+                        )
+                        end_prefix, last_num, _ = parse_usn(
+                            batch["to_usn"]
+                        )
 
-                        first_usn = format_usn(prefix, current, width)
-                        last_usn = format_usn(prefix, last, width)
-                        con.execute("""INSERT INTO allotments(exam_id,room_id,branch,semester,from_usn,to_usn,student_count)
-                            VALUES(?,?,?,?,?,?,?)""",(exam_id,room["id"],batch["branch"],batch["semester"],first_usn,last_usn,count))
-                        # A room may host multiple branches for the same exam if space remains.
-                        free_rooms[room_index]=dict(room)
-                        free_rooms[room_index]["capacity"]-=count
-                        if free_rooms[room_index]["capacity"]<=0: room_index+=1
-                        current=last+1
-                    if failed: break
-                if failed:
-                    con.execute("DELETE FROM allotments WHERE exam_id=?",(exam_id,))
-                    flash("Insufficient available room capacity. Add rooms or reduce the registered USN ranges.", "error")
-                else:
-                    con.commit(); flash("Room allotment generated successfully.", "success")
-            con.commit()
-    result=con.execute("""SELECT a.*,r.room_no,r.block,e.title,e.exam_date,e.start_time,e.end_time
-        FROM allotments a JOIN rooms r ON r.id=a.room_id JOIN exams e ON e.id=a.exam_id
-        ORDER BY e.exam_date,r.room_no,a.branch""").fetchall()
+                        if prefix != end_prefix or last_num < first_num:
+                            raise ValueError(
+                                "A registered USN range is invalid."
+                            )
+
+                        usns = []
+                        for number in range(first_num, last_num + 1):
+                            usn = format_usn(prefix, number, width)
+                            if usn in seen_usns:
+                                raise ValueError(
+                                    f"Duplicate USN found: {usn}. "
+                                    "Check the registered student ranges."
+                                )
+                            seen_usns.add(usn)
+                            usns.append(usn)
+
+                        if usns:
+                            groups.append({
+                                "branch": batch["branch"],
+                                "semester": batch["semester"],
+                                "usns": usns,
+                                "next": 0
+                            })
+
+                    total_students = sum(len(g["usns"]) for g in groups)
+                    total_capacity = sum(r["capacity"] for r in free_rooms)
+
+                    if total_students > total_capacity:
+                        raise ValueError(
+                            f"Insufficient available room capacity. "
+                            f"{total_students} students need seats, but only "
+                            f"{total_capacity} seats are available."
+                        )
+
+                    # Fill each room to its capacity. Within each room,
+                    # take one student at a time from each branch/semester
+                    # group to create a mixed seating sequence.
+                    for room in free_rooms:
+                        remaining_seats = room["capacity"]
+                        room_group_usns = [[] for _ in groups]
+
+                        while remaining_seats > 0:
+                            added_this_round = False
+
+                            for group_index, group in enumerate(groups):
+                                if remaining_seats <= 0:
+                                    break
+
+                                if group["next"] < len(group["usns"]):
+                                    room_group_usns[group_index].append(
+                                        group["usns"][group["next"]]
+                                    )
+                                    group["next"] += 1
+                                    remaining_seats -= 1
+                                    added_this_round = True
+
+                            if not added_this_round:
+                                break
+
+                        # Store one compact row for each branch/semester
+                        # range assigned to this room, not one row per student.
+                        for group, assigned_usns in zip(groups, room_group_usns):
+                            if not assigned_usns:
+                                continue
+
+                            con.execute("""
+                                INSERT INTO allotments
+                                (exam_id, room_id, branch, semester,
+                                 from_usn, to_usn, student_count)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                exam_id,
+                                room["id"],
+                                group["branch"],
+                                group["semester"],
+                                assigned_usns[0],
+                                assigned_usns[-1],
+                                len(assigned_usns)
+                            ))
+
+                        if all(
+                            group["next"] >= len(group["usns"])
+                            for group in groups
+                        ):
+                            break
+
+                    con.commit()
+                    flash(
+                        "Room-capacity-based mixed branch and semester "
+                        "allotment generated successfully.",
+                        "success"
+                    )
+
+                except ValueError as error:
+                    con.rollback()
+                    flash(str(error), "error")
+
+    result = con.execute("""
+        SELECT a.*, r.room_no, r.block,
+               e.title, e.exam_date, e.start_time, e.end_time
+        FROM allotments a
+        JOIN rooms r ON r.id=a.room_id
+        JOIN exams e ON e.id=a.exam_id
+        ORDER BY e.exam_date, r.room_no, a.branch, a.semester
+    """).fetchall()
+
     con.close()
-    return render_template("resource.html", exams=exam_rows, rows=result)
+    return render_template(
+        "resource.html",
+        exams=exam_rows,
+        rows=result
+    )
+
 
 @app.route("/allotment")
 @login_required
@@ -652,11 +783,6 @@ def staff_duty_delete(item_id):
     con=db(); con.execute("DELETE FROM staff_duties WHERE id=?",(item_id,)); con.commit(); con.close()
     flash("Staff duty removed.", "success"); return redirect(url_for("staff_duty"))
 
-@app.route("/practical")
-@login_required
-def practical():
-    con=db(); rows=con.execute("SELECT * FROM exams WHERE exam_type='Practical' ORDER BY exam_date,start_time").fetchall(); con.close()
-    return render_template("practical.html", rows=rows)
 
 @app.route("/reports")
 @login_required
